@@ -243,6 +243,18 @@ async fn follow(
         .context("connecting")?;
     let _connection = AbortOnDrop(tokio::spawn(connection));
 
+    let publication = client
+        .query_opt(
+            "SELECT 1 FROM pg_publication WHERE pubname = $1",
+            &[&config.publication],
+        )
+        .await?;
+    if publication.is_none() {
+        bail!(
+            "no publication {0} in Postgres (CREATE PUBLICATION {0} FOR TABLE <the grants tables>)",
+            config.publication
+        );
+    }
     let names: BTreeSet<TableName> = state.lock().unwrap().tables.iter().cloned().collect();
     let mut tables = HashMap::new();
     for table in &names {
@@ -314,12 +326,21 @@ async fn follow(
     info!(provider = %name, slot = %config.slot, dropped_old_slot = dropped > 0, tables = ?names, "permissions: read from Postgres; following changes");
 
     let mut relations: HashMap<u32, Relation> = HashMap::new();
+    // between a Begin and its Commit: the transaction isn't applied yet
+    let mut in_transaction = false;
+    let mut slot = SlotWatch::default();
+    let mut check = tokio::time::interval(SLOT_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let event = stream
-            .recv()
-            .await
-            .context("replication")?
-            .context("the replication stream ended")?;
+        let event = tokio::select! {
+            event = stream.recv() => event
+                .context("replication")?
+                .context("the replication stream ended")?,
+            _ = check.tick() => {
+                slot.check(name, config, &client).await?;
+                continue;
+            }
+        };
         let mut s = state.lock().unwrap();
         let at = match event {
             ReplicationEvent::XLogData { data, .. } => {
@@ -350,11 +371,27 @@ async fn follow(
                 }
                 None
             }
+            ReplicationEvent::Begin { .. } => {
+                in_transaction = true;
+                None
+            }
+            // applied (the state is in memory, rebuilt at each start: nothing to flush)
             ReplicationEvent::Commit { end_lsn, .. } => {
+                in_transaction = false;
                 stream.update_applied_lsn(end_lsn);
                 Some(end_lsn)
             }
-            ReplicationEvent::KeepAlive { wal_end, .. } => Some(wal_end),
+            // Everything before `wal_end` has been sent, and so applied, except a transaction
+            // still being received. pgoutput sends nothing for transactions without published
+            // changes, so for a database that writes mostly elsewhere these are the only
+            // positions that come: without confirming them the slot never moves and Postgres
+            // keeps all the WAL behind it. The crate sends the applied position to Postgres
+            // every status interval (and in answer to a keepalive that asks for one).
+            // (Nor is anything told in the middle of a transaction.)
+            ReplicationEvent::KeepAlive { wal_end, .. } if !in_transaction => {
+                stream.update_applied_lsn(wal_end);
+                Some(wal_end)
+            }
             _ => None,
         };
         if let Some(at) = at {
@@ -366,6 +403,64 @@ async fn follow(
             // what a transaction changed is told whole
             s.publish();
         }
+    }
+}
+
+/// How often the slot is looked at in `pg_replication_slots`.
+const SLOT_CHECK: Duration = Duration::from_secs(60);
+/// How often its position is logged while it keeps up.
+const SLOT_REPORT: Duration = Duration::from_secs(600);
+/// WAL kept for the slot beyond which every check warns.
+const SLOT_LAG_WARN: i64 = 256 << 20;
+
+/// The provider's slot as Postgres sees it: logged now and then, warned about when Postgres
+/// keeps much WAL for it, and an error (so the provider starts over, with a new slot) when it's
+/// gone or invalidated.
+#[derive(Default)]
+struct SlotWatch {
+    reported: Option<std::time::Instant>,
+}
+
+impl SlotWatch {
+    async fn check(
+        &mut self,
+        name: &str,
+        config: &PostgresConfig,
+        client: &tokio_postgres::Client,
+    ) -> Result<()> {
+        let row = client
+            .query_opt(
+                "SELECT confirmed_flush_lsn::text, restart_lsn::text, wal_status, \
+                   pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint, \
+                   pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)::bigint \
+                 FROM pg_replication_slots WHERE slot_name = $1",
+                &[&config.slot],
+            )
+            .await
+            .context("checking the replication slot")?;
+        let Some(row) = row else {
+            bail!("replication slot {} is gone", config.slot);
+        };
+        let confirmed: Option<String> = row.get(0);
+        let restart: Option<String> = row.get(1);
+        let wal_status: Option<String> = row.get(2);
+        let lag: Option<i64> = row.get(3);
+        let retained: Option<i64> = row.get(4);
+        if wal_status.as_deref() == Some("lost") {
+            bail!(
+                "replication slot {} was invalidated (wal_status lost: past max_slot_wal_keep_size?)",
+                config.slot
+            );
+        }
+        let mib = |b: Option<i64>| b.unwrap_or(0) >> 20;
+        let behind = lag.unwrap_or(0).max(retained.unwrap_or(0));
+        if behind >= SLOT_LAG_WARN || wal_status.as_deref() == Some("unreserved") {
+            warn!(provider = %name, slot = %config.slot, confirmed = ?confirmed, restart = ?restart, wal_status = ?wal_status, lag_mib = mib(lag), retained_mib = mib(retained), "permissions: Postgres keeps much WAL for the replication slot");
+        } else if self.reported.is_none_or(|t| t.elapsed() >= SLOT_REPORT) {
+            info!(provider = %name, slot = %config.slot, confirmed = ?confirmed, restart = ?restart, wal_status = ?wal_status, lag_mib = mib(lag), retained_mib = mib(retained), "permissions: replication slot");
+            self.reported = Some(std::time::Instant::now());
+        }
+        Ok(())
     }
 }
 
