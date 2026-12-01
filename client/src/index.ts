@@ -222,7 +222,11 @@ export interface LiveClientOptions {
    * subject isn't `user`: then it closes).
    */
   onAuthError?: (error: LiveError) => void;
-  /** Initial reconnect delay; doubles up to `maxBackoffMs`. */
+  /**
+   * Initial reconnect delay; doubles up to `maxBackoffMs`, each wait a random time between half
+   * of it and all of it. It starts again once the server takes a connection (verifies its
+   * credential, if it has one): a connection refused at the hello waits longer each time.
+   */
   minBackoffMs?: number;
   maxBackoffMs?: number;
   /** WebSocket implementation (defaults to the global one). */
@@ -355,6 +359,8 @@ export class LiveClient {
   private connecting = false;
   /** The current connection's credential is verified (`authenticated`). */
   private authenticated = false;
+  /** What the open connection waits for before the backoff starts again (none: taken). */
+  private awaiting: "credential" | "declared" | null = null;
   private verifiedSubject: string | undefined;
   private renewTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -902,6 +908,7 @@ export class LiveClient {
       return;
     }
     this.authenticated = true;
+    this.accepted();
     this.verifiedSubject = msg.subject;
     if (this.renewTimer) clearTimeout(this.renewTimer);
     this.renewTimer = null;
@@ -930,7 +937,12 @@ export class LiveClient {
     const ws = new Impl(this.opts.url);
     this.ws = ws;
     ws.onopen = () => {
-      this.backoff = this.opts.minBackoffMs;
+      // the backoff starts again once the server takes the connection: at once with no hello,
+      // when it verifies the credential (`onAuthenticated`), or for a declared user (which the
+      // server doesn't answer) at its first message that isn't the connection's refusal. One
+      // refused at the hello leaves it, so the next attempt waits longer, like a failed connect.
+      this.awaiting = token !== undefined ? "credential" : this.opts.user !== undefined ? "declared" : null;
+      if (this.awaiting === null) this.accepted();
       // subscriptions and inserts may follow at once: the server takes them after the hello
       if (token !== undefined) this.send({ type: "hello", token });
       else if (this.opts.user !== undefined) this.send({ type: "hello", user: this.opts.user });
@@ -970,9 +982,17 @@ export class LiveClient {
     };
   }
 
+  /** The server took the connection: the backoff starts again. */
+  private accepted(): void {
+    this.awaiting = null;
+    this.backoff = this.opts.minBackoffMs;
+  }
+
   private scheduleReconnect(): void {
     if (this.closed || this.reconnectTimer) return;
-    const delay = this.backoff;
+    // between half the backoff and all of it, at random: clients that lost the server together
+    // don't all come back together
+    const delay = this.backoff / 2 + Math.random() * (this.backoff / 2);
     this.backoff = Math.min(this.backoff * 2, this.opts.maxBackoffMs);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -989,6 +1009,8 @@ export class LiveClient {
       }
       return;
     }
+    // a subscription's or an insert's: the server took the declared user
+    if (this.awaiting === "declared") this.accepted();
     const bytes = text.length;
     const pending = msg.id ? this.inserts.get(msg.id) : undefined;
     if (pending) {

@@ -1036,3 +1036,101 @@ async fn a_failing_provider_is_told_and_asked_again() {
     let mut ws = server.next().await;
     assert_eq!(ws.recv().await, json!({"type": "hello", "token": "t2"}));
 }
+
+/// The time between connections `n` and `n + 1`, for each refusal `refuse` makes of the
+/// connection's hello, then the connection after one the server takes (`take`).
+async fn reconnect_gaps(
+    server: &mut FakeServer,
+    refusals: usize,
+    refuse: impl AsyncFn(FakeConn),
+    take: impl AsyncFn(&mut FakeConn),
+) -> (Vec<Duration>, Duration) {
+    let mut gaps = vec![];
+    let mut ws = server.next().await;
+    let mut at = std::time::Instant::now();
+    for _ in 0..refusals {
+        ws.recv().await;
+        refuse(ws).await;
+        ws = server.next().await;
+        gaps.push(at.elapsed());
+        at = std::time::Instant::now();
+    }
+    ws.recv().await;
+    ws.recv().await;
+    take(&mut ws).await;
+    // taken: the next reconnect starts from the shortest backoff again
+    ws.close().await;
+    let at = std::time::Instant::now();
+    let _ = server.next().await;
+    (gaps, at.elapsed())
+}
+
+/// Each gap is at least half its backoff (40 ms, doubling), and at most all of it (with room
+/// for a slow machine): it grows.
+fn growing(gaps: &[Duration]) {
+    for (i, gap) in gaps.iter().enumerate() {
+        let backoff = Duration::from_millis(40 << i);
+        assert!(
+            *gap >= backoff / 2 && *gap < backoff + Duration::from_millis(150),
+            "gap {i}: {gap:?} for a backoff of {backoff:?} ({gaps:?})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_refused_hello_backs_off_until_a_credential_is_taken() {
+    let mut server = FakeServer::start().await;
+    let (tx, _errors) = mpsc::unbounded_channel();
+    let mut opts = ClientOptions::new(&server.url)
+        .credentials(|| async { Ok::<_, std::convert::Infallible>("expired".to_string()) })
+        .on_auth_error(move |e| {
+            let _ = tx.send(e.clone());
+        });
+    opts.min_backoff = Duration::from_millis(40);
+    let client = LiveClient::new(opts);
+    let _sub = client.subscribe::<Row>(SQL);
+    let (gaps, after) = reconnect_gaps(
+        &mut server,
+        5,
+        async |mut ws| {
+            ws.send(json!({"type": "error", "code": "AUTH_EXPIRED", "message": "expired"}))
+                .await;
+            ws.close_with(4401, "AUTH_EXPIRED").await;
+        },
+        async |ws| {
+            let expires_at = unix_ms() + 60_000;
+            ws.send(
+                json!({"type": "authenticated", "subject": "agent:7", "expires_at": expires_at}),
+            )
+            .await;
+            ws.send(snapshot("s1", json!([]))).await;
+        },
+    )
+    .await;
+    growing(&gaps);
+    assert!(after < Duration::from_millis(40 + 150), "{after:?}");
+}
+
+#[tokio::test]
+async fn a_declared_user_backs_off_until_the_server_answers() {
+    let mut server = FakeServer::start().await;
+    let mut opts = ClientOptions::new(&server.url).user("bob");
+    opts.min_backoff = Duration::from_millis(40);
+    let client = LiveClient::new(opts);
+    let _sub = client.subscribe::<Row>(SQL);
+    let (gaps, after) = reconnect_gaps(
+        &mut server,
+        4,
+        // a server that takes no declared users
+        async |mut ws| {
+            ws.send(json!({"type": "error", "code": "PERMISSION_DENIED", "message": "anonymous"}))
+                .await;
+            ws.close_with(4401, "PERMISSION_DENIED").await;
+        },
+        // which the server doesn't answer: its subscriptions' answers say it took it
+        async |ws| ws.send(snapshot("s1", json!([]))).await,
+    )
+    .await;
+    growing(&gaps);
+    assert!(after < Duration::from_millis(40 + 150), "{after:?}");
+}

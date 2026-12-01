@@ -88,7 +88,9 @@ const BUFFER: usize = 64;
 pub struct ClientOptions {
     /// e.g. `ws://127.0.0.1:8080/live`
     pub url: String,
-    /// The first reconnect delay; doubles up to `max_backoff`.
+    /// The first reconnect delay; doubles up to `max_backoff`, each wait a random time between
+    /// half of it and all of it. It starts again once the server takes a connection (verifies its
+    /// credential, if it has one): a connection refused at the hello waits longer each time.
     pub min_backoff: Duration,
     pub max_backoff: Duration,
     /// Who the client says it is (`hello {user}`, sent on every connect), on a server that

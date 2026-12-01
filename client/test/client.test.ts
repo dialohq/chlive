@@ -818,3 +818,71 @@ test("a credential for someone other than `user` closes the client", async () =>
   assert.equal(FakeSocket.all.length, 1, "no reconnecting");
   assert.equal(client.subject, undefined);
 });
+
+/** The next socket the client opens, and how long after `since` it came. */
+async function nextSocket(count: number, since: number): Promise<[FakeSocket, number]> {
+  while (FakeSocket.all.length <= count) {
+    if (performance.now() - since > 5000) throw new Error("no reconnect");
+    await tick(1);
+  }
+  return [FakeSocket.all[count], performance.now() - since];
+}
+
+/**
+ * The gaps between a connection's refusal (`refuse`) and the next connection, `refusals` times,
+ * then the gap after one the server takes (`take`). Each refused gap is at least half its backoff
+ * (40 ms, doubling) and at most all of it (with room for a slow machine); after one taken, the
+ * backoff starts again.
+ */
+async function backsOff(refusals: number, refuse: (ws: FakeSocket) => void, take: (ws: FakeSocket) => void) {
+  await tick(0);
+  let ws = FakeSocket.all[0];
+  const gaps: number[] = [];
+  for (let i = 0; i < refusals; i++) {
+    ws.open();
+    refuse(ws);
+    const [next, gap] = await nextSocket(i + 1, performance.now());
+    gaps.push(gap);
+    ws = next;
+  }
+  gaps.forEach((gap, i) => {
+    const backoff = 40 * 2 ** i;
+    assert.ok(gap >= backoff / 2 - 1 && gap < backoff + 150, `gap ${i}: ${gap} ms for ${backoff} ms (${gaps})`);
+  });
+  ws.open();
+  take(ws);
+  ws.close();
+  const [, after] = await nextSocket(refusals + 1, performance.now());
+  assert.ok(after < 40 + 150, `after it was taken: ${after} ms`);
+}
+
+test("a refused hello backs off until a credential is taken", async () => {
+  const { client } = credentialed({ minBackoffMs: 40 });
+  client.subscribe(SQL, () => {});
+  await backsOff(
+    5,
+    (ws) => {
+      ws.deliver({ type: "error", code: "AUTH_EXPIRED", message: "expired" });
+      ws.close(4401, "AUTH_EXPIRED");
+    },
+    (ws) => ws.deliver({ type: "authenticated", subject: "agent:7", expires_at: Date.now() + 600_000 }),
+  );
+  client.close();
+});
+
+test("a declared user backs off until the server answers", async () => {
+  FakeSocket.all = [];
+  const client = new LiveClient({ url: "ws://x/live", user: "bob", minBackoffMs: 40, cache: false, WebSocket: FakeSocket as any, onAuthError: () => {} });
+  client.subscribe(SQL, () => {});
+  await backsOff(
+    4,
+    // a server that takes no declared users
+    (ws) => {
+      ws.deliver({ type: "error", code: "PERMISSION_DENIED", message: "anonymous" });
+      ws.close(4401, "PERMISSION_DENIED");
+    },
+    // which the server doesn't answer: its subscriptions' answers say it took it
+    (ws) => ws.deliver({ type: "snapshot", id: "s1", columns: COLUMNS, rows: [] }),
+  );
+  client.close();
+});

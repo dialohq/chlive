@@ -223,9 +223,16 @@ async fn run(opts: ClientOptions, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
                     Flow::Go
                 }
                 Ok((ws, _)) => {
-                    backoff = opts.min_backoff;
-                    let flow =
-                        connected(ws, &opts, token, &mut subs, &mut inserts, &mut cmds).await;
+                    let flow = connected(
+                        ws,
+                        &opts,
+                        token,
+                        &mut subs,
+                        &mut inserts,
+                        &mut cmds,
+                        &mut backoff,
+                    )
+                    .await;
                     inserts.disconnected();
                     if let Flow::Stop = flow {
                         return;
@@ -241,7 +248,7 @@ async fn run(opts: ClientOptions, mut cmds: mpsc::UnboundedReceiver<Cmd>) {
             continue;
         }
         // wait, still taking commands
-        let wait = tokio::time::sleep(backoff);
+        let wait = tokio::time::sleep(jittered(backoff));
         backoff = (backoff * 2).min(opts.max_backoff);
         if taking(wait, &mut cmds, &mut subs, &mut inserts)
             .await
@@ -302,6 +309,18 @@ fn renewal(before: Duration, expires_at: i64) -> Duration {
     Duration::from_millis(left - before)
 }
 
+/// Between half of `backoff` and all of it, at random: clients that lost the server together
+/// don't all come back together.
+fn jittered(backoff: Duration) -> Duration {
+    use std::hash::{BuildHasher, Hasher};
+    // keyed at random, and differently on each call: random enough to spread retries
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let half = backoff / 2;
+    half + half.mul_f64((random >> 11) as f64 / (1u64 << 53) as f64)
+}
+
 /// A provider that failed to renew is asked again this much later (while the credential lasts).
 const RENEW_RETRY: Duration = Duration::from_secs(5);
 
@@ -310,6 +329,12 @@ type Socket =
 
 /// One open connection, until it drops (`Go`: reconnect), its credential expires (`Now`:
 /// reconnect at once, with a new one) or the client closes (`Stop`).
+///
+/// `backoff` starts again once the server takes the connection: at once without a hello, when
+/// it verifies the credential, or, for a declared user (which the server doesn't answer), at its
+/// first message that isn't the connection's refusal. A connection refused at the hello leaves
+/// it as it is, so the next attempt waits longer, like after a failed connect.
+#[allow(clippy::too_many_arguments)]
 async fn connected(
     ws: Socket,
     opts: &ClientOptions,
@@ -317,8 +342,11 @@ async fn connected(
     subs: &mut BTreeMap<String, Sub>,
     inserts: &mut Inserts,
     cmds: &mut mpsc::UnboundedReceiver<Cmd>,
+    backoff: &mut Duration,
 ) -> Flow {
     let (mut sink, mut stream) = ws.split();
+    let declared = token.is_none() && opts.user.is_some();
+    let mut accept = || *backoff = opts.min_backoff;
     let hello = match (token, &opts.user) {
         (Some(token), _) => Some(ClientMsg::Hello {
             user: None,
@@ -330,6 +358,9 @@ async fn connected(
         }),
         (None, None) => None,
     };
+    if hello.is_none() {
+        accept();
+    }
     // subscriptions and inserts may follow at once: the server takes them after the hello
     if let Some(hello) = hello {
         if sink.send(text(&hello)).await.is_err() {
@@ -430,6 +461,7 @@ async fn connected(
                 Some(Ok(Message::Text(t))) => match dispatch(subs, inserts, t.as_str()).await {
                     Some(ServerMsg::Authenticated { expires_at, .. }) => {
                         authenticated = true;
+                        accept();
                         if opts.credentials.is_some() {
                             let wait = renewal(opts.refresh_before, expires_at);
                             renew_at = Some(Box::pin(tokio::time::sleep(wait)));
@@ -443,8 +475,18 @@ async fn connected(
                     {
                         auth_error(opts, &code, message);
                     }
-                    Some(other) => tracing::warn!(message = ?other, "chlive: a message for no subscription"),
-                    None => {}
+                    Some(other) => {
+                        if declared && !matches!(other, ServerMsg::Error { .. }) {
+                            accept();
+                        }
+                        tracing::warn!(message = ?other, "chlive: a message for no subscription");
+                    }
+                    // a subscription's or an insert's: the connection was taken
+                    None => {
+                        if declared {
+                            accept();
+                        }
+                    }
                 },
                 Some(Ok(Message::Close(frame))) => {
                     let expired = frame.is_some_and(|f| {
